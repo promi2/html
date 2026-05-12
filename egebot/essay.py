@@ -77,6 +77,15 @@ SYSTEM_PROMPT = """Ты — учитель русского языка, гото
 на каждый), 3) позиция автора, 4) своё отношение + обоснование, 5) вывод.
 - Не используй маркированные списки, эмодзи, Markdown.
 
+КРИТИЧЕСКИ ВАЖНО — ФОРМАТ ОТВЕТА:
+- Не выводи никаких рассуждений, черновиков, планов, «**Drafting...**», \
+«**Paragraph N:**», подсчётов слов, сводок результатов поиска, заметок о \
+ревизии и тому подобного.
+- Не объясняй пользователю, что ты делаешь и какие источники нашёл.
+- Сразу выводи ГОТОВОЕ финальное сочинение одним связным блоком текста, \
+разбитым на абзацы. После сочинения — служебный блок, как описано ниже. \
+Больше ничего.
+
 После основного текста сочинения добавь СЛУЖЕБНЫЙ блок (он не считается в \
 объёме сочинения):
 
@@ -148,12 +157,64 @@ def _build_config(use_search: bool) -> types.GenerateContentConfig:
             tools = [types.Tool(google_search=types.GoogleSearch())]
         except Exception:
             tools = None
-    return types.GenerateContentConfig(
+    kwargs: dict = dict(
         system_instruction=SYSTEM_PROMPT,
         temperature=0.7,
         max_output_tokens=8192,
         tools=tools,
     )
+    try:
+        # Gemini 2.5 "thinking" budget: low budget keeps internal monologue
+        # short and stops the model from emitting drafting steps into the
+        # final user-visible response. We don't disable thinking entirely
+        # (budget=0) because tool-use + grounding benefits from some
+        # planning headroom.
+        kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=512)
+    except Exception:
+        pass
+    return types.GenerateContentConfig(**kwargs)
+
+
+_LEAK_MARKERS = (
+    "**Drafting",
+    "**Paragraph",
+    "**Word count",
+    "**Revision",
+    "Drafting -",
+    "The search results",
+    "I will use the examples",
+    "Now I can proceed",
+)
+
+
+def _clean_essay_text(text: str) -> str:
+    """Strip drafting/thinking artefacts if the model leaks any."""
+    if not text:
+        return text
+    # If any leak marker appears, try to find the first paragraph that looks
+    # like the real essay (a long, prose-y paragraph that doesn't start with
+    # "**" or a label) and keep from there on.
+    if not any(m in text for m in _LEAK_MARKERS):
+        return text.strip()
+
+    paragraphs = [p.strip() for p in text.split("\n\n") if p.strip()]
+    cleaned: list[str] = []
+    keep = False
+    for p in paragraphs:
+        if p.startswith("**") or p.startswith("*   ") or p.startswith("---"):
+            # Markdown-y / drafting paragraph
+            if keep:
+                # If we already started keeping, stop on a clear meta block
+                if any(m in p for m in _LEAK_MARKERS):
+                    break
+            continue
+        # Skip very short summary lines like "Total: 344 words."
+        if p.lower().startswith(("total:", "paragraph", "word count")):
+            continue
+        keep = True
+        cleaned.append(p)
+    out = "\n\n".join(cleaned).strip()
+    return out or text.strip()
 
 
 def generate_from_variant(
@@ -177,7 +238,7 @@ def generate_from_variant(
         contents=parts,
         config=_build_config(use_search=use_search),
     )
-    return resp.text or ""
+    return _clean_essay_text(resp.text or "")
 
 
 def generate_from_photos(
@@ -196,4 +257,4 @@ def generate_from_photos(
         contents=parts,
         config=_build_config(use_search=use_search),
     )
-    return resp.text or ""
+    return _clean_essay_text(resp.text or "")
