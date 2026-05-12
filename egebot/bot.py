@@ -1,0 +1,239 @@
+"""Telegram bot: writes EGE Russian-language task-27 essays via Gemini.
+
+Commands:
+- /start, /help — usage
+- /variant <N> — generate essay for variant N (1-36) from the built-in PDF.
+- Send a photo of a source text — generate essay from that photo.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import sys
+from io import BytesIO
+from pathlib import Path
+
+from aiogram import Bot, Dispatcher, F
+from aiogram.client.default import DefaultBotProperties
+from aiogram.enums import ChatAction, ParseMode
+from aiogram.filters import Command, CommandStart
+from aiogram.types import Message
+
+from essay import generate_from_photos, generate_from_variant
+
+LOG = logging.getLogger("egebot")
+
+BASE_DIR = Path(__file__).resolve().parent
+DATA_DIR = BASE_DIR / "data"
+PAGES_DIR = DATA_DIR / "pages"
+VARIANTS_FILE = DATA_DIR / "variants.json"
+
+TELEGRAM_BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
+
+
+def load_variants() -> dict[str, dict]:
+    if not VARIANTS_FILE.exists():
+        raise SystemExit(
+            f"Missing {VARIANTS_FILE}. Run scripts/build_variants.py first."
+        )
+    with VARIANTS_FILE.open(encoding="utf-8") as f:
+        return json.load(f)
+
+
+VARIANTS: dict[str, dict] = {}
+
+
+HELP_TEXT = (
+    "Привет! Я пишу сочинения для 27 задания ЕГЭ по русскому языку.\n\n"
+    "<b>Что я умею:</b>\n"
+    "• <code>/variant N</code> — написать сочинение по варианту N (1-36) "
+    "из встроенного сборника. Например: <code>/variant 5</code>.\n"
+    "• Просто пришли мне <b>фото</b> страницы с исходным текстом — я "
+    "сам прочитаю текст и напишу сочинение по нему.\n\n"
+    "Сочинение пишется на 260-300 слов с соблюдением структуры и "
+    "критериев К1-К12 (формулировка проблемы, комментарий с двумя "
+    "примерами и смысловой связью, позиция автора, своё мнение с "
+    "обоснованием, вывод).\n\n"
+    "Если присылаешь несколько фото подряд (одна за другой), "
+    "я объединю их в один текст. Подожди ~2-3 секунды между ними."
+)
+
+
+dp = Dispatcher()
+bot = Bot(
+    token=TELEGRAM_BOT_TOKEN,
+    default=DefaultBotProperties(parse_mode=ParseMode.HTML),
+)
+
+
+@dp.message(CommandStart())
+async def cmd_start(msg: Message) -> None:
+    await msg.answer(HELP_TEXT)
+
+
+@dp.message(Command("help"))
+async def cmd_help(msg: Message) -> None:
+    await msg.answer(HELP_TEXT)
+
+
+@dp.message(Command("variant"))
+async def cmd_variant(msg: Message) -> None:
+    args = (msg.text or "").split(maxsplit=1)
+    if len(args) < 2:
+        await msg.answer(
+            "Укажи номер варианта: <code>/variant 5</code> (1-36)."
+        )
+        return
+    raw = args[1].strip()
+    try:
+        n = int(raw)
+    except ValueError:
+        await msg.answer(f"«{raw}» — не число. Пример: <code>/variant 5</code>.")
+        return
+    if not 1 <= n <= 36:
+        await msg.answer("Номер варианта должен быть от 1 до 36.")
+        return
+
+    key = str(n)
+    if key not in VARIANTS:
+        await msg.answer(f"Вариант {n} не найден в базе. Странно, напиши автору.")
+        return
+
+    info = VARIANTS[key]
+    problem = info["problem"]
+    author_position = info["author_position"]
+    page_files = [PAGES_DIR / fn for fn in info.get("text_pages", [])]
+    page_files = [p for p in page_files if p.exists()]
+
+    if not page_files:
+        await msg.answer(
+            f"Для варианта {n} нет страниц исходного текста на диске. "
+            f"Похоже, бот не был полностью развёрнут. Напиши автору."
+        )
+        return
+
+    await msg.answer(
+        f"<b>Вариант {n}</b>\n"
+        f"<b>Проблема:</b> {problem}\n\n"
+        f"Пишу сочинение... (15-40 секунд)"
+    )
+    await bot.send_chat_action(msg.chat.id, ChatAction.TYPING)
+
+    try:
+        essay_text = await asyncio.to_thread(
+            generate_from_variant, problem, author_position, page_files
+        )
+    except Exception as e:
+        LOG.exception("Gemini failed for variant %s", n)
+        await msg.answer(f"Ошибка генерации: <code>{e}</code>. Попробуй ещё раз через минуту.")
+        return
+
+    await _send_long_text(msg, essay_text)
+
+
+_photo_queue: dict[int, list[bytes]] = {}
+_photo_tasks: dict[int, asyncio.Task] = {}
+_PHOTO_DEBOUNCE_SEC = 2.5
+
+
+@dp.message(F.photo)
+async def on_photo(msg: Message) -> None:
+    if not msg.photo:
+        return
+    biggest = msg.photo[-1]
+    buf = BytesIO()
+    await bot.download(biggest, destination=buf)
+    img = buf.getvalue()
+    cid = msg.chat.id
+    _photo_queue.setdefault(cid, []).append(img)
+
+    existing = _photo_tasks.get(cid)
+    if existing and not existing.done():
+        existing.cancel()
+    _photo_tasks[cid] = asyncio.create_task(_handle_photos_after_debounce(msg))
+
+
+async def _handle_photos_after_debounce(msg: Message) -> None:
+    try:
+        await asyncio.sleep(_PHOTO_DEBOUNCE_SEC)
+    except asyncio.CancelledError:
+        return
+    cid = msg.chat.id
+    photos = _photo_queue.pop(cid, [])
+    _photo_tasks.pop(cid, None)
+    if not photos:
+        return
+
+    await msg.answer(
+        f"Принял {len(photos)} фото. Распознаю текст и пишу сочинение... "
+        f"(20-60 секунд)"
+    )
+    await bot.send_chat_action(msg.chat.id, ChatAction.TYPING)
+
+    try:
+        essay_text = await asyncio.to_thread(generate_from_photos, photos)
+    except Exception as e:
+        LOG.exception("Gemini failed on photos")
+        await msg.answer(
+            f"Ошибка генерации: <code>{e}</code>. Попробуй ещё раз — "
+            f"возможно, текст плохо виден на фото."
+        )
+        return
+
+    await _send_long_text(msg, essay_text)
+
+
+@dp.message(F.text)
+async def on_text(msg: Message) -> None:
+    text = (msg.text or "").strip()
+    if text.isdigit():
+        n = int(text)
+        if 1 <= n <= 36:
+            msg.text = f"/variant {n}"
+            await cmd_variant(msg)
+            return
+    await msg.answer(
+        "Я понимаю команду <code>/variant N</code> и фото с исходным текстом. "
+        "Напиши <code>/help</code> для подробностей."
+    )
+
+
+async def _send_long_text(msg: Message, text: str) -> None:
+    """Telegram allows max 4096 chars per message; split on paragraph breaks."""
+    if not text:
+        await msg.answer("Пустой ответ от модели, попробуй ещё раз.")
+        return
+    limit = 3900
+    chunks: list[str] = []
+    cur = ""
+    for para in text.split("\n\n"):
+        if len(cur) + len(para) + 2 > limit and cur:
+            chunks.append(cur)
+            cur = para
+        else:
+            cur = (cur + "\n\n" + para) if cur else para
+    if cur:
+        chunks.append(cur)
+    for ch in chunks:
+        await msg.answer(ch.strip())
+
+
+async def main() -> None:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    )
+    global VARIANTS
+    VARIANTS = load_variants()
+    LOG.info("Loaded %d variants", len(VARIANTS))
+    await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
+
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        sys.exit(0)

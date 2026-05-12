@@ -1,0 +1,199 @@
+"""Gemini-powered EGE Russian-language task-27 essay generator.
+
+Given either a known variant (problem + author position + source-text image
+pages) or a user-uploaded photo of a source text, produces a 230-330 word
+essay following EGE criteria К1-К12.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+from pathlib import Path
+
+from google import genai
+from google.genai import types
+
+LOG = logging.getLogger(__name__)
+
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
+GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
+
+_client: genai.Client | None = None
+
+
+def get_client() -> genai.Client:
+    global _client
+    if _client is None:
+        _client = genai.Client(api_key=GEMINI_API_KEY)
+    return _client
+
+
+SYSTEM_PROMPT = """Ты — учитель русского языка, готовящий школьников к ЕГЭ.
+Твоя задача — написать ОБРАЗЦОВОЕ сочинение по 27 заданию ЕГЭ (часть С) \
+на основе исходного текста.
+
+Если у тебя есть инструмент поиска в интернете, используй его так: найди \
+разборы / готовые сочинения по этому исходному тексту и проблеме (по имени \
+автора и фразам из текста) на сайтах вроде «Решу ЕГЭ», «4ЕГЭ», «Могу \
+писать», «Незнайка». Из найденных образцов возьми удачные структурные \
+ходы, формулировки и литературные/исторические примеры — но НЕ копируй \
+их дословно: всегда переформулируй своими словами. Если найденный образец \
+не соответствует исходному тексту (другой текст, другой автор, другая \
+проблема) — игнорируй его. Не ссылайся в сочинении на источники из поиска \
+— используй их только для собственной подготовки.
+
+ОБЯЗАТЕЛЬНАЯ СТРУКТУРА сочинения (К1-К4 — содержание):
+1. Формулировка проблемы исходного текста (1-2 предложения).
+2. Комментарий к проблеме:
+   - Первый пример-иллюстрация из текста (1-2 предложения) + пояснение к нему \
+(что показывает этот пример? почему важен?).
+   - Второй пример-иллюстрация из текста (1-2 предложения) + пояснение к нему.
+   - Смысловая связь между примерами (противопоставление / дополнение / \
+причина-следствие / сопоставление и т. д.) + пояснение связи.
+3. Позиция автора (1-2 предложения, ясно и однозначно).
+4. Собственное отношение к позиции автора + обоснование (можно с примером \
+из жизни / истории / литературы / кино, 2-3 предложения).
+5. Заключение, обобщающее ответ на проблему (1-2 предложения).
+
+ТРЕБОВАНИЯ К РЕЧИ И ОФОРМЛЕНИЮ (К5-К12):
+- Объём строго 230-330 слов (оптимально 260-300). Считаются самостоятельные \
+и служебные части речи. Сокращения и инициалы — одно слово.
+- Без пересказа: 5-7 предложений с фактами текста, остальное — твой анализ.
+- НИ ОДНОЙ орфографической, пунктуационной, грамматической или речевой \
+ошибки. Никаких канцеляризмов («данный», «вышеперечисленный»), штампов и \
+плеоназмов. Не повторяй одно слово два раза в соседних предложениях, \
+используй синонимы / местоимения.
+- Стиль — публицистический, средний уровень школьника-выпускника (не выше): \
+без избыточно сложных метафор и редкой лексики; но и без бытового сленга.
+- Цитаты из текста — короткие, в кавычках «...», и помечены номером \
+предложения, если он есть в исходном тексте.
+- Не выдумывай факты, имена, цитаты, которых нет в исходном тексте. Все \
+ссылки на текст — только по тому, что реально есть в исходнике.
+- НИКАКИХ ВВОДНЫХ ПОДЗАГОЛОВКОВ («Проблема:», «Комментарий:», «Позиция \
+автора:» и т.п.). Сочинение должно быть цельным связным текстом, \
+оформленным абзацами.
+- Абзацы: 1) проблема, 2) комментарий (можно разбить на 2 абзаца — по примеру \
+на каждый), 3) позиция автора, 4) своё отношение + обоснование, 5) вывод.
+- Не используй маркированные списки, эмодзи, Markdown.
+
+После основного текста сочинения добавь СЛУЖЕБНЫЙ блок (он не считается в \
+объёме сочинения):
+
+---
+Количество слов: <число>
+Проблема: <формулировка>
+Позиция автора: <формулировка>
+"""
+
+
+ESSAY_USER_TEMPLATE = """Напиши сочинение по заданию 27 ЕГЭ по русскому языку.
+
+Сформулированная составителями ВАРИАНТА проблема: {problem}
+
+Авторская позиция (как её формулируют составители): {author_position}
+
+Исходный текст для анализа — на прилагаемых изображениях (это страницы из \
+сборника типовых вариантов ЕГЭ). Внимательно прочитай текст, отыщи в нём \
+конкретные эпизоды/предложения, которые подтверждают сформулированную \
+проблему и позицию автора, и используй их как примеры-иллюстрации в \
+комментарии. Цитируй кратко.
+
+Объём — 260-300 слов. Соблюдай все требования из системной инструкции."""
+
+
+PHOTO_USER_TEMPLATE = """Напиши сочинение по заданию 27 ЕГЭ по русскому языку.
+
+Исходный текст находится на прилагаемой фотографии (или фотографиях). \
+Сначала внимательно прочитай весь исходный текст. Затем:
+
+1. Сам определи одну из ключевых проблем, поставленных автором (выбирай ту, \
+по которой в тексте есть наиболее ясные примеры-иллюстрации).
+2. Сам сформулируй позицию автора по этой проблеме на основе того, что \
+сказано в тексте (особенно — авторские отступления, оценочная лексика, \
+прямая речь автора, концовка).
+3. Напиши сочинение по этим проблеме и позиции, следуя структуре и нормам \
+из системной инструкции.
+
+Объём — 260-300 слов. Соблюдай все требования из системной инструкции."""
+
+
+def _make_image_parts(image_paths: list[Path]) -> list[types.Part]:
+    parts: list[types.Part] = []
+    for p in image_paths:
+        suffix = p.suffix.lower()
+        mime = {
+            ".png": "image/png",
+            ".jpg": "image/jpeg",
+            ".jpeg": "image/jpeg",
+            ".webp": "image/webp",
+        }.get(suffix, "image/png")
+        parts.append(
+            types.Part.from_bytes(data=p.read_bytes(), mime_type=mime)
+        )
+    return parts
+
+
+def _make_image_bytes_parts(images: list[bytes]) -> list[types.Part]:
+    return [
+        types.Part.from_bytes(data=img, mime_type="image/jpeg")
+        for img in images
+    ]
+
+
+def _build_config(use_search: bool) -> types.GenerateContentConfig:
+    tools: list[types.Tool] | None = None
+    if use_search:
+        try:
+            tools = [types.Tool(google_search=types.GoogleSearch())]
+        except Exception:
+            tools = None
+    return types.GenerateContentConfig(
+        system_instruction=SYSTEM_PROMPT,
+        temperature=0.7,
+        max_output_tokens=8192,
+        tools=tools,
+    )
+
+
+def generate_from_variant(
+    problem: str,
+    author_position: str,
+    text_image_paths: list[Path],
+    use_search: bool = True,
+) -> str:
+    """Generate essay when we know the variant (problem + position + pages)."""
+    client = get_client()
+    parts: list[types.Part | str] = list(_make_image_parts(text_image_paths))
+    parts.append(
+        ESSAY_USER_TEMPLATE.format(
+            problem=problem,
+            author_position=author_position,
+        )
+    )
+
+    resp = client.models.generate_content(
+        model=GEMINI_MODEL,
+        contents=parts,
+        config=_build_config(use_search=use_search),
+    )
+    return resp.text or ""
+
+
+def generate_from_photos(
+    image_bytes_list: list[bytes],
+    use_search: bool = True,
+) -> str:
+    """Generate essay from user-supplied photo(s) of a source text."""
+    client = get_client()
+    parts: list[types.Part | str] = list(
+        _make_image_bytes_parts(image_bytes_list)
+    )
+    parts.append(PHOTO_USER_TEMPLATE)
+
+    resp = client.models.generate_content(
+        model=GEMINI_MODEL,
+        contents=parts,
+        config=_build_config(use_search=use_search),
+    )
+    return resp.text or ""
