@@ -105,6 +105,7 @@ async def cmd_variant(msg: Message) -> None:
     info = VARIANTS[key]
     problem = info["problem"]
     author_position = info["author_position"]
+    source_text = info.get("source_text_ocr", "")
     page_files = [PAGES_DIR / fn for fn in info.get("text_pages", [])]
     page_files = [p for p in page_files if p.exists()]
 
@@ -124,7 +125,8 @@ async def cmd_variant(msg: Message) -> None:
 
     try:
         essay_text = await asyncio.to_thread(
-            generate_from_variant, problem, author_position, page_files
+            generate_from_variant,
+            problem, author_position, page_files, source_text,
         )
     except Exception as e:
         LOG.exception("Gemini failed for variant %s", n)
