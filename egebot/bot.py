@@ -16,23 +16,61 @@ import sys
 from io import BytesIO
 from pathlib import Path
 
-from aiogram import Bot, Dispatcher, F
-from aiogram.client.default import DefaultBotProperties
-from aiogram.enums import ChatAction, ParseMode
-from aiogram.filters import Command, CommandStart
-from aiogram.types import Message
+BASE_DIR = Path(__file__).resolve().parent
 
-from essay import generate_from_photos, generate_from_variant
-import providers as _providers
+
+def _load_dotenv() -> None:
+    """Load KEY=VALUE pairs from .env (next to this file) into os.environ.
+
+    Lets users on Windows just put a .env next to bot.py and run
+    `python bot.py` without separately setting environment variables.
+    Existing process env vars take priority over .env contents.
+    """
+    env_path = BASE_DIR / ".env"
+    if not env_path.exists():
+        return
+    for raw in env_path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        key = key.strip()
+        value = value.strip().strip('"').strip("'")
+        if not key:
+            continue
+        os.environ.setdefault(key, value)
+
+
+_load_dotenv()
+
+
+from aiogram import Bot, Dispatcher, F  # noqa: E402
+from aiogram.client.default import DefaultBotProperties  # noqa: E402
+from aiogram.enums import ChatAction, ParseMode  # noqa: E402
+from aiogram.filters import Command, CommandStart  # noqa: E402
+from aiogram.types import Message  # noqa: E402
+
+from essay import generate_from_photos, generate_from_variant  # noqa: E402
+import providers as _providers  # noqa: E402
 
 LOG = logging.getLogger("egebot")
 
-BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = BASE_DIR / "data"
 PAGES_DIR = DATA_DIR / "pages"
 VARIANTS_FILE = DATA_DIR / "variants.json"
 
-TELEGRAM_BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
+try:
+    TELEGRAM_BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
+except KeyError:
+    raise SystemExit(
+        "Не задана переменная окружения TELEGRAM_BOT_TOKEN.\n\n"
+        "Положи рядом с bot.py файл .env (смотри .env.example), в нём:\n"
+        "  TELEGRAM_BOT_TOKEN=1234567890:AAH...\n"
+        "  GEMINI_API_KEY=AIza...     # либо NVIDIA_API_KEY\n"
+        "и заново запусти `python bot.py`."
+    ) from None
 
 
 def load_variants() -> dict[str, dict]:
