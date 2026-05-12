@@ -23,6 +23,7 @@ from aiogram.filters import Command, CommandStart
 from aiogram.types import Message
 
 from essay import generate_from_photos, generate_from_variant
+import providers as _providers
 
 LOG = logging.getLogger("egebot")
 
@@ -58,7 +59,11 @@ HELP_TEXT = (
     "примерами и смысловой связью, позиция автора, своё мнение с "
     "обоснованием, вывод).\n\n"
     "Если присылаешь несколько фото подряд (одна за другой), "
-    "я объединю их в один текст. Подожди ~2-3 секунды между ними."
+    "я объединю их в один текст. Подожди ~2-3 секунды между ними.\n\n"
+    "Для разнообразия стиля под капотом подключено несколько моделей "
+    "(Gemini, Llama, DeepSeek, Mistral, Qwen, Nemotron, Kimi) — "
+    "для каждого запроса выбирается случайная. Посмотреть список и "
+    "выбрать модель вручную: <code>/models</code>."
 )
 
 
@@ -81,10 +86,12 @@ async def cmd_help(msg: Message) -> None:
 
 @dp.message(Command("variant"))
 async def cmd_variant(msg: Message) -> None:
-    args = (msg.text or "").split(maxsplit=1)
+    args = (msg.text or "").split()
     if len(args) < 2:
         await msg.answer(
-            "Укажи номер варианта: <code>/variant 5</code> (1-36)."
+            "Укажи номер варианта: <code>/variant 5</code> (1-36).\n"
+            "Можно явно выбрать модель: <code>/variant 5 llama-3.3</code>.\n"
+            "Список моделей: <code>/models</code>."
         )
         return
     raw = args[1].strip()
@@ -96,6 +103,21 @@ async def cmd_variant(msg: Message) -> None:
     if not 1 <= n <= 36:
         await msg.answer("Номер варианта должен быть от 1 до 36.")
         return
+
+    requested_provider: str | None = None
+    if len(args) >= 3:
+        provider_key = args[2].strip()
+        if provider_key not in _providers.REGISTRY:
+            await msg.answer(
+                f"Не знаю модель «{provider_key}». Список: <code>/models</code>."
+            )
+            return
+        if provider_key not in _providers.list_available():
+            await msg.answer(
+                f"Модель «{provider_key}» сейчас недоступна (нет API-ключа в .env)."
+            )
+            return
+        requested_provider = provider_key
 
     key = str(n)
     if key not in VARIANTS:
@@ -124,16 +146,25 @@ async def cmd_variant(msg: Message) -> None:
     await bot.send_chat_action(msg.chat.id, ChatAction.TYPING)
 
     try:
-        essay_text = await asyncio.to_thread(
+        essay_text, model_label = await asyncio.to_thread(
             generate_from_variant,
-            problem, author_position, page_files, source_text,
+            problem,
+            author_position,
+            page_files,
+            source_text,
+            True,
+            requested_provider,
         )
     except Exception as e:
-        LOG.exception("Gemini failed for variant %s", n)
-        await msg.answer(f"Ошибка генерации: <code>{e}</code>. Попробуй ещё раз через минуту.")
+        LOG.exception("LLM failed for variant %s", n)
+        await msg.answer(
+            f"Ошибка генерации: <code>{e}</code>. Попробуй ещё раз через "
+            f"минуту или укажи другую модель (<code>/models</code>)."
+        )
         return
 
     await _send_long_text(msg, essay_text)
+    await msg.answer(f"<i>модель: {model_label}</i>")
 
 
 _photo_queue: dict[int, list[bytes]] = {}
@@ -176,9 +207,11 @@ async def _handle_photos_after_debounce(msg: Message) -> None:
     await bot.send_chat_action(msg.chat.id, ChatAction.TYPING)
 
     try:
-        essay_text = await asyncio.to_thread(generate_from_photos, photos)
+        essay_text, model_label = await asyncio.to_thread(
+            generate_from_photos, photos,
+        )
     except Exception as e:
-        LOG.exception("Gemini failed on photos")
+        LOG.exception("LLM failed on photos")
         await msg.answer(
             f"Ошибка генерации: <code>{e}</code>. Попробуй ещё раз — "
             f"возможно, текст плохо виден на фото."
@@ -186,6 +219,30 @@ async def _handle_photos_after_debounce(msg: Message) -> None:
         return
 
     await _send_long_text(msg, essay_text)
+    await msg.answer(f"<i>модель: {model_label}</i>")
+
+
+@dp.message(Command("models"))
+async def cmd_models(msg: Message) -> None:
+    available = _providers.list_available()
+    if not available:
+        await msg.answer(
+            "Нет настроенных моделей. Добавь GEMINI_API_KEY и/или "
+            "NVIDIA_API_KEY в .env."
+        )
+        return
+    lines = [
+        "<b>Доступные модели</b> (rotate — выбирается случайная):",
+        "",
+    ]
+    for key in available:
+        label = _providers.provider_label(key)
+        lines.append(f"• <code>{key}</code> — {label}")
+    lines.append("")
+    lines.append(
+        "Чтобы выбрать модель вручную: <code>/variant 5 llama-3.3</code>."
+    )
+    await msg.answer("\n".join(lines))
 
 
 @dp.message(F.text)
